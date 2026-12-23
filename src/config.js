@@ -401,6 +401,10 @@ export const config = Object.freeze({
   maxQuestionLength: num(process.env.MAX_QUESTION_LENGTH, 2000),
   maxAnswerLength: num(process.env.MAX_ANSWER_LENGTH, 2000),
   maxCategoryLength: num(process.env.MAX_CATEGORY_LENGTH, 64),
+  // Caps the admin-managed taxonomy's size (#826) — unbounded growth would
+  // inflate the set stored under 'known-categories' and every isValidCategory
+  // check that scans it.
+  maxCategoryCount: num(process.env.MAX_CATEGORY_COUNT, 500),
   maxWorkerIdLength: num(process.env.MAX_WORKER_ID_LENGTH, 128),
 
   // Worker-facing draft suggestions (oracle.js shouldDraftSuggestion()).

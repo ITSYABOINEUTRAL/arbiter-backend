@@ -171,10 +171,6 @@ export function createReadOnlyGate({ role, readPaths = [] }) {
   };
 }
 
-function escapeRegExp(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 /**
  * Tracks in-flight fulfillments so shutdown can wait for them. `track()`
  * takes the promise for one question's dispatch → reconcile → settle run.

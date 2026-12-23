@@ -1,4 +1,5 @@
 import { store } from './store.js';
+import { config } from './config.js';
 
 /**
  * Configurable category taxonomy management. When configured, dispatch.js's
@@ -7,7 +8,10 @@ import { store } from './store.js';
  * lowercase only), so existing deployments without an admin-managed list
  * continue to work unchanged.
  *
- * Storage: durable, no TTL (same choice as reputation/payer indexes).
+ * Storage: a durable Redis/in-memory SET (SADD/SREM/SMEMBERS), not a plain
+ * array, so two concurrent create/delete calls are two independent atomic
+ * ops instead of a read-modify-write race that drops whichever write loses
+ * (#826). No TTL (same choice as reputation/payer indexes).
  */
 
 const CATEGORY_INDEX_KEY = 'known-categories';
@@ -16,7 +20,8 @@ const CATEGORY_INDEX_KEY = 'known-categories';
  * Get all configured categories. Returns an empty array if none are set.
  */
 export async function getCategories(readStore = store) {
-  return (await readStore.get(CATEGORY_INDEX_KEY)) || [];
+  const members = await readStore.smembers(CATEGORY_INDEX_KEY);
+  return members.slice().sort();
 }
 
 /**
@@ -32,30 +37,57 @@ export async function isValidCategory(category, readStore = store) {
 }
 
 /**
- * Create a new category. Validates that it's a non-empty string and not
- * already in the taxonomy.
+ * Create a new category. Validates that it's a non-empty string, within the
+ * configured length and count caps, and not already in the taxonomy.
+ * Throws with `err.code` set so callers (admin.js/server.js) can map it to
+ * the right HTTP status: 'DUPLICATE' (-> 409), 'TOO_LONG' | 'CAP_EXCEEDED'
+ * (-> 400).
  */
 export async function createCategory(category) {
   const normalized = String(category).trim().toLowerCase();
   if (normalized === '') {
-    throw new Error('category cannot be empty');
+    const err = new Error('category cannot be empty');
+    err.code = 'INVALID';
+    throw err;
   }
+  if (normalized.length > config.maxCategoryLength) {
+    const err = new Error(`category exceeds maximum length of ${config.maxCategoryLength}`);
+    err.code = 'TOO_LONG';
+    throw err;
+  }
+  // Checked before the atomic add purely to give a clearer error when the
+  // taxonomy is already full; sadd() below is what actually makes the
+  // duplicate check and the write atomic, not this read.
   const existing = await getCategories();
-  if (existing.includes(normalized)) {
-    throw new Error(`category "${normalized}" already exists`);
+  if (existing.length >= config.maxCategoryCount && !existing.includes(normalized)) {
+    const err = new Error(`taxonomy is at its maximum of ${config.maxCategoryCount} categories`);
+    err.code = 'CAP_EXCEEDED';
+    throw err;
   }
-  await store.set(CATEGORY_INDEX_KEY, [normalized, ...existing]);
+  // SADD is atomic and reports whether the member was newly added, so two
+  // concurrent creates of the same category can't both believe they won,
+  // and two creates of different categories can't clobber each other.
+  const added = await store.sadd(CATEGORY_INDEX_KEY, normalized);
+  if (added === 0) {
+    const err = new Error(`category "${normalized}" already exists`);
+    err.code = 'DUPLICATE';
+    throw err;
+  }
 }
 
 /**
- * Delete a category from the taxonomy.
+ * Delete a category from the taxonomy. Throws with `err.code = 'NOT_FOUND'`
+ * (-> 404) when the category isn't present.
  */
 export async function deleteCategory(category) {
   const normalized = String(category).trim().toLowerCase();
-  const existing = await getCategories();
-  const updated = existing.filter((c) => c !== normalized);
-  if (updated.length === existing.length) {
-    throw new Error(`category "${normalized}" not found`);
+  // SREM is atomic and reports whether it actually removed anything, so
+  // concurrent deletes of different categories can't lose each other's
+  // writes the way `getCategories()` + `store.set(filtered)` could.
+  const removed = await store.srem(CATEGORY_INDEX_KEY, normalized);
+  if (!removed) {
+    const err = new Error(`category "${normalized}" not found`);
+    err.code = 'NOT_FOUND';
+    throw err;
   }
-  await store.set(CATEGORY_INDEX_KEY, updated);
 }

@@ -28,6 +28,7 @@ import {
 } from './sponsor.js';
 import { getStashedQuestion, nextQuestionId } from './pendingQuestions.js';
 import { validateQuestion, validateAnswer } from './questionValidation.js';
+import { getCategories } from './categories.js';
 import { getOwedOnChain, getStakeOnChain, getLatestLedgerSequence, isInsufficientBalanceError } from './stellarClient.js';
 import { askMetered, getMeteredBalance, depositInstructions } from './metered.js';
 import { getLeaderboard } from './leaderboard.js';
@@ -423,7 +424,8 @@ app.post('/oracle/sandbox', refuseWhileDraining, rateLimited('sandbox', byIp), a
 app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req, res) => {
   const questionId = req.header('X-Question-Id');
   const paymentTx = req.header('X-Payment-Tx');
-  const { question, tier, category, payerAddress, token, consensusMode, tolerance } = req.body || {};
+  let { category } = req.body || {};
+  const { question, tier, payerAddress, token, consensusMode, tolerance } = req.body || {};
   // Optional worker referral code (#99). Rejected here only if malformed;
   // whether it actually attributes the payer is decided once payment is
   // verified (first payment only, never self-referral — payerReferrals.js).
@@ -456,6 +458,21 @@ app.post('/oracle', refuseWhileDraining, rateLimited('oracle', byIp), async (req
   if (createsQuestion) {
     const questionError = validateQuestion(question);
     if (questionError) return res.status(400).json({ error: questionError });
+    // #824: payer-submitted categories were stored and routed as free text
+    // even with a taxonomy configured — only worker-declared categories
+    // went through validateCategory(). Validate here, once, before any
+    // charge or reservation, and store the normalized form.
+    if (category !== undefined && category !== null && category !== '') {
+      if (typeof category !== 'string') {
+        return res.status(400).json({ error: 'category must be a string' });
+      }
+      const normalizedCategory = category.trim().toLowerCase();
+      const allowedCategories = await getCategories();
+      if (allowedCategories.length > 0 && !allowedCategories.includes(normalizedCategory)) {
+        return res.status(400).json({ error: `unknown category "${normalizedCategory}"`, allowedCategories });
+      }
+      category = normalizedCategory;
+    }
   }
 
   if (apiKeyAccountId) {
@@ -1484,15 +1501,23 @@ app.get('/app/events', async (req, res) => {
   });
   res.flushHeaders();
 
+  // #823: registerWorker() reports which declared categories actually made
+  // it into the taxonomy (`effective`) and which were unknown and dropped
+  // (`rejected`), so the `connected` event can tell the worker instead of
+  // silently downgrading it to a literal 'uncategorized' specialty.
+  let effective = categories;
+  let rejected = [];
   try {
-    await registerWorker(workerId, res, categories);
+    const result = await registerWorker(workerId, res, categories);
+    effective = result.effective;
+    rejected = result.rejected;
   } catch (err) {
     req.log.warn({ err, workerId }, 'failed to register worker presence');
   }
   // Shared-IP signal for collusion.js (stored only as an HMAC). Not awaited:
   // it's bookkeeping and must never delay the SSE handshake.
   recordWorkerIp(workerId, req.ip);
-  res.write(`event: connected\ndata: ${JSON.stringify({ workerId, categories })}\n\n`);
+  res.write(`event: connected\ndata: ${JSON.stringify({ workerId, categories: effective, rejectedCategories: rejected })}\n\n`);
 
   const keepAlive = setInterval(() => res.write(': keep-alive\n\n'), 15_000);
 
@@ -1718,7 +1743,9 @@ app.post('/admin/categories', requireAdmin, async (req, res) => {
   try {
     res.status(201).json(await createCategoryAdmin(category));
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    // #826: a duplicate create is a conflict (409), not a bad request.
+    const status = err.code === 'DUPLICATE' ? 409 : 400;
+    res.status(status).json({ error: err.message });
   }
 });
 
@@ -1726,7 +1753,10 @@ app.delete('/admin/categories/:category', requireAdmin, async (req, res) => {
   try {
     res.json(await deleteCategoryAdmin(req.params.category));
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    // #826: deleting a category that was never there is "not found" (404),
+    // not a bad request.
+    const status = err.code === 'NOT_FOUND' ? 404 : 400;
+    res.status(status).json({ error: err.message });
   }
 });
 

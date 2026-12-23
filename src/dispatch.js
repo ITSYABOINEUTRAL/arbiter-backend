@@ -322,13 +322,18 @@ function normalizeCategory(category) {
 /**
  * Validate a category against the configured taxonomy. If taxonomy is empty,
  * any non-empty string is allowed (backward compatible). If configured and
- * the category is not found, downgrade to 'uncategorized' with a warning log.
+ * the category is not found, drop it (return null) rather than downgrading
+ * it to a literal 'uncategorized' specialty (#823) — a worker who declared
+ * only unknown categories should fall back to being a generalist (empty
+ * category set), not become a specialist in a category nobody can match,
+ * which silently excluded it from every real category whenever any
+ * specialist for that category was online.
  */
 export async function validateCategory(category) {
   const normalized = normalizeCategory(category);
   if (!(await isValidCategory(normalized))) {
-    logger.warn({ category, normalized }, 'unknown category downgraded to uncategorized');
-    return 'uncategorized';
+    logger.warn({ category, normalized }, 'unknown category rejected by taxonomy');
+    return null;
   }
   return normalized;
 }
@@ -342,12 +347,45 @@ export async function checkConnectionRateLimit(ip) {
   return checkRateLimit(`sse:${rateLimitKey(ip)}`, config.worker.rateLimitMaxConnections, config.worker.rateLimitWindowMs);
 }
 
+/**
+ * Registers a worker's SSE connection. Returns `{ effective, rejected }`:
+ * the categories that passed taxonomy validation (what the worker is
+ * actually routed on) and the raw ones that didn't (#823 — so callers, e.g.
+ * the `connected` SSE event, can tell the worker what was dropped instead
+ * of silently downgrading it).
+ *
+ * Inserts into `workers` synchronously, before any `await`, using the raw
+ * normalized categories (#825). `GET /app/events` wires up `req.on('close',
+ * () => unregisterWorker(id))` around this call; if that insert happened
+ * only after awaiting validateCategory() for each category, a disconnect
+ * during that async gap would run unregisterWorker() first (deleting
+ * nothing, since nothing was in the Map yet), and the still-pending
+ * registerWorker() would then add the worker and write presence for an
+ * already-closed socket — a ghost that counts as online and is selected
+ * for broadcasts until its presence TTL lapses. Taxonomy validation still
+ * happens, just after the synchronous insert; if the connection closed in
+ * the meantime (`workers.get(workerId) !== record`), this bails out before
+ * writing presence rather than resurrecting a just-unregistered worker.
+ */
 export async function registerWorker(workerId, res, categories = []) {
-  const normalized = await Promise.all(categories.map((c) => validateCategory(c)));
   const connectedAt = Date.now();
-  workers.set(workerId, { res, categories: new Set(normalized), connectedAt });
-  await writePresence(workerId, normalized);
+  const raw = categories.map((c) => normalizeCategory(c));
+  const record = { res, categories: new Set(raw), connectedAt };
+  workers.set(workerId, record);
+
+  const validated = await Promise.all(raw.map((c) => validateCategory(c)));
+  const effective = validated.filter((c) => c !== null);
+  const rejected = raw.filter((_, i) => validated[i] === null);
+
+  // The connection already closed (and unregisterWorker already ran) while
+  // the taxonomy reads above were in flight — don't write presence for a
+  // worker that isn't registered anymore.
+  if (workers.get(workerId) !== record) return { effective, rejected };
+
+  record.categories = new Set(effective);
+  await writePresence(workerId, effective);
   await startWorkerSession(workerId, connectedAt);
+  return { effective, rejected };
 }
 
 // Answer-velocity bookkeeping for the admin risk score (#122, see

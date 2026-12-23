@@ -123,6 +123,21 @@ class MemoryStore {
     return [...entry.value];
   }
 
+  /** Atomic set-remove, the counterpart to sadd() — categories.js's
+   * deleteCategory() (#826) needs this so concurrent admin edits can't drop
+   * an unrelated member the way a read-modify-write array would. Returns
+   * the number of members actually removed, matching Redis SREM. Same
+   * no-`await`-between-read-and-write discipline as sadd(). */
+  async srem(key, member) {
+    const entry = this.map.get(key);
+    const now = Date.now();
+    const alive = Boolean(entry && (!entry.expiresAt || entry.expiresAt >= now));
+    if (!alive) return 0;
+    const had = entry.value.has(member);
+    entry.value.delete(member);
+    return had ? 1 : 0;
+  }
+
   /** Remaining TTL in milliseconds, matching Redis PTTL semantics: -2 when
    * the key does not exist, -1 when it exists with no expiry, otherwise the
    * remaining milliseconds. Used by rateLimit.js to compute Retry-After. */
@@ -333,6 +348,12 @@ export class RedisStore {
 
   async smembers(key) {
     return this.client.smembers(key);
+  }
+
+  // SREM is atomic and returns how many members it removed, matching
+  // MemoryStore.srem() (#826).
+  async srem(key, member) {
+    return this.client.srem(key, member);
   }
 
   // PTTL semantics: -2 missing key, -1 no expiry, else remaining ms.
